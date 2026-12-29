@@ -1,0 +1,116 @@
+namespace hoststat
+
+/// A statistic that could not be read or parsed; `source` names the file or command.
+@derive(Show)
+pub struct Unavailable { pub source: str }
+
+impl http.Status for Unavailable {
+    fn status(_e: Self) -> u16 { 500 }
+}
+
+/// Bytes used and total.
+@derive(Copy, Eq, Show)
+pub struct Usage { pub used: u64, pub total: u64 }
+
+pub fn collect() -> Stats needs { std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    let mem = parse_meminfo(read("/proc/meminfo")?)?
+    let disk = disk_usage("/")?
+    Stats {
+        host: read("/proc/sys/kernel/hostname")?.trim(),
+        load: parse_load(read("/proc/loadavg")?)?,
+        cores: count_cores(read("/proc/stat")?),
+        mem_used_bytes: mem.used,
+        mem_total_bytes: mem.total,
+        disk_used_bytes: disk.used,
+        disk_total_bytes: disk.total,
+        temp_c: cpu_temp(),
+        uptime_sec: parse_uptime(read("/proc/uptime")?)?,
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Unavailable } {
+    std.sys.Fs.read_text(path) ?? fail Unavailable { source: path.clone() }
+}
+
+/// The 1, 5 and 15 minute averages.
+pub fn parse_load(text: str) -> Vec<f64> fails { Unavailable } {
+    let words = std.text.split_whitespace(text)
+    let out: Vec<f64> = []
+    for i in 0..3u64 {
+        let word = words.get(i) ?? fail Unavailable { source: "/proc/loadavg" }
+        out.push(std.num.parse_f64(word) ?? fail Unavailable { source: "/proc/loadavg" })
+    }
+    out
+}
+
+pub fn parse_uptime(text: str) -> u64 fails { Unavailable } {
+    let whole = std.text.split_once(text, ".") ?? fail Unavailable { source: "/proc/uptime" }
+    std.num.parse_u64(whole.before) ?? fail Unavailable { source: "/proc/uptime" }
+}
+
+/// Counts the online CPUs: the `cpu0`, `cpu1`, .. lines, without the `cpu ` total.
+pub fn count_cores(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("cpu") && !line.starts_with("cpu ") { n += 1 }
+    }
+    n
+}
+
+/// Used memory is `MemTotal - MemAvailable`, so reclaimable cache counts as free.
+pub fn parse_meminfo(text: str) -> Usage fails { Unavailable } {
+    let total = meminfo_bytes(text, "MemTotal:")?
+    let available = meminfo_bytes(text, "MemAvailable:")?
+    Usage { used: total - std.num.min(available, total), total }
+}
+
+priv fn meminfo_bytes(text: str, key: str) -> u64 fails { Unavailable } {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let words = std.text.split_whitespace(line)
+            let kib = words.get(1) ?? fail Unavailable { source: "/proc/meminfo" }
+            return (std.num.parse_u64(kib) ?? fail Unavailable { source: "/proc/meminfo" }) * 1024
+        }
+    }
+    fail Unavailable { source: "/proc/meminfo" }
+}
+
+priv fn disk_usage(mount: str) -> Usage needs { std.sys.Process } fails { Unavailable } {
+    let cmd = std.sys.command("df")
+    cmd.args = ["-kP", mount.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.Process.run(cmd) ?? fail Unavailable { source: "df" }
+    parse_df(out.stdout)?
+}
+
+/// Reads the last line of `df -kP`: filesystem, 1024-blocks, used, available, capacity, mount.
+pub fn parse_df(text: str) -> Usage fails { Unavailable } {
+    let lines = text.trim().lines()
+    if lines.len() < 2 { fail Unavailable { source: "df" } }
+    let words = std.text.split_whitespace(lines[lines.len() - 1])
+    let total = std.num.parse_u64(words.get(1) ?? "") ?? fail Unavailable { source: "df" }
+    let used = std.num.parse_u64(words.get(2) ?? "") ?? fail Unavailable { source: "df" }
+    Usage { used: used * 1024, total: total * 1024 }
+}
+
+/// The CPU sensor if there is a known one (Intel, AMD, ARM), else the first thermal zone.
+pub fn cpu_temp() -> Option<f64> needs { std.sys.Fs } {
+    let root = "/sys/class/hwmon"
+    let entries = std.sys.Fs.list(root) ?? []
+    for entry in entries {
+        let dir = std.path.join(root, entry.name)
+        let name = (std.sys.Fs.read_text(std.path.join(dir, "name")) ?? "").trim()
+        if name == "coretemp" || name == "k10temp" || name == "zenpower" || name == "cpu_thermal" {
+            if millidegrees(std.path.join(dir, "temp1_input")) is .Some(t) { return .Some(t) }
+        }
+    }
+    millidegrees("/sys/class/thermal/thermal_zone0/temp")
+}
+
+priv fn millidegrees(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    match try std.num.parse_f64(text.trim()) {
+        .Ok(t) => .Some(t / 1000.0)
+        .Err(_) => .None
+    }
+}

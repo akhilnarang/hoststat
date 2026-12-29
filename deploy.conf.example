@@ -1,0 +1,8 @@
+# Copy to deploy.conf, which git ignores. deploy.sh reads it as Bash.
+
+# Port the agent listens on, on every host.
+port=8080
+
+# SSH destinations to deploy to when you name none: anything `ssh` accepts,
+# or localhost for this machine, which skips SSH.
+hosts=(web01 user@web02)

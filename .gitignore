@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/hoststat
+
+/dist/
+
+# Your hosts and port
+/deploy.conf

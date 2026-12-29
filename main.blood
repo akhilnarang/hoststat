@@ -1,0 +1,42 @@
+namespace hoststat
+
+/// One snapshot of this machine, as `GET /` returns it.
+@derive(std.Json, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Stats {
+    pub host: str,
+    pub load: Vec<f64>,
+    pub cores: u64,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub disk_used_bytes: u64,
+    pub disk_total_bytes: u64,
+    /// `null` when the machine has no temperature sensor, as in most VMs.
+    pub temp_c: Option<f64>,
+    pub uptime_sec: u64,
+}
+
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/")
+    fn stats() -> Stats fails { Unavailable }
+}
+
+pub layer Api.Live: Api needs { std.sys.Fs, std.sys.Process } {
+    fn stats() -> Stats fails { Unavailable } { collect()? }
+}
+
+/// Listens on `BIND_ADDR` (default `127.0.0.1`) and `PORT` (default `8080`).
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, http.RouteConflict } {
+    provide { std.sys.Host, Api.Live, Api.Http.App } {
+        let addr = std.sys.Env.var("BIND_ADDR") ?? "127.0.0.1"
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080")?
+        if port > 65535 { fail std.Overflow {} }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(addr, port.to_u16())?, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.sys.Stdio.eprintln("listening on http://$addr:$port")
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}

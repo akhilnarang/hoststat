@@ -1,0 +1,56 @@
+namespace hoststat
+
+test "load averages" {
+    assert parse_load("0.42 0.38 0.31 1/234 5678\n")? == [0.42, 0.38, 0.31]
+    assert (try parse_load("0.42 0.38")).is_err()
+}
+
+test "uptime drops the fraction" {
+    assert parse_uptime("1220400.55 4000.10\n")? == 1220400
+}
+
+test "cores skip the total line" {
+    assert count_cores("cpu  1 2 3\ncpu0 1 2 3\ncpu1 1 2 3\nintr 9\n") == 2
+}
+
+test "used memory excludes what is available" {
+    let text = "MemTotal:       1000 kB\nMemFree:         100 kB\nMemAvailable:    600 kB\n"
+    assert parse_meminfo(text)? == Usage { used: 400 * 1024, total: 1000 * 1024 }
+    assert (try parse_meminfo("MemTotal: 1000 kB\n")).is_err()
+}
+
+test "df in KiB becomes bytes" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 2000 500 1500 25% /\n"
+    assert parse_df(text)? == Usage { used: 500 * 1024, total: 2000 * 1024 }
+    assert (try parse_df("")).is_err()
+}
+
+test "the CPU sensor wins over the thermal zone, and no sensor is null" {
+    provide { std.sys.MemFs } {
+        assert cpu_temp().is_none()
+        std.sys.Fs.make_dir_all("/sys/class/thermal/thermal_zone0")?
+        std.sys.write_text("/sys/class/thermal/thermal_zone0/temp", "16800\n")?
+        assert cpu_temp() == .Some(16.8)
+        std.sys.Fs.make_dir_all("/sys/class/hwmon/hwmon1")?
+        std.sys.write_text("/sys/class/hwmon/hwmon1/name", "k10temp\n")?
+        std.sys.write_text("/sys/class/hwmon/hwmon1/temp1_input", "44200\n")?
+        assert cpu_temp() == .Some(44.2)
+    }
+}
+
+layer Api.Fixed: Api {
+    fn stats() -> Stats fails { Unavailable } {
+        Stats {
+            host: "web01", load: [0.42, 0.38, 0.31], cores: 4, mem_used_bytes: 1, mem_total_bytes: 2,
+            disk_used_bytes: 3, disk_total_bytes: 4, temp_c: .Some(44.2), uptime_sec: 5,
+        }
+    }
+}
+
+test "the endpoint answers the agreed JSON" {
+    provide { Api.Fixed, Api.Http.App, http.Call.Loopback } {
+        let reply = http.call(.Get, "/")
+        assert reply.status == 200
+        assert reply.body.as_bytes().to_str()? == r#"{"host":"web01","load":[0.42,0.38,0.31],"cores":4,"memUsedBytes":1,"memTotalBytes":2,"diskUsedBytes":3,"diskTotalBytes":4,"tempC":44.2,"uptimeSec":5}"#
+    }
+}
